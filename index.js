@@ -1101,6 +1101,12 @@ function apply(ctx, rawConfig = {}) {
    */
   function ensureRouteGuard(agent, st) {
     if (st.routeGuard) return;
+    // DSH 0.2.1+ freezes provider/model at step preparation. An agent/request
+    // listener that rewrites them makes the host throw
+    // ("use agent.model.select() before step preparation"), so on those hosts
+    // the switch is recorded through agent.model.select() instead and there is
+    // nothing to force here. Only the legacy path arms st.routeOverride.
+    if (agent?.model && typeof agent.model.select === "function") return;
     const handler = async (payload, next) => {
       const config = await next();
       const override = st.routeOverride;
@@ -1159,9 +1165,12 @@ function apply(ctx, rawConfig = {}) {
       try { return typeof ctx.get === "function" ? ctx.get(name) : undefined; } catch { return undefined; }
     };
     const llm = lookup("llm");
-    const sessions = lookup("sessionController")?.agents;
     if (cfg.modelFallback.enabled) {
-      log.info(`model fallback wiring: llm catalog ${llm ? "reachable" : "missing"}, session selection ${sessions?.selectForNextRequest ? "reachable" : "missing"}, pinned routes: ${cfg.fallbackRoutes.length}`);
+      const agent = typeof ctx.agents?.list === "function" ? ctx.agents.list()[0] : undefined;
+      const modern = agent?.model && typeof agent.model.select === "function";
+      const legacy = lookup("sessionController")?.agents?.selectForNextRequest;
+      const selection = modern ? "agent.model.select" : legacy ? "session controller (legacy)" : "missing";
+      log.info(`model fallback wiring: llm catalog ${llm ? "reachable" : "missing"}, model selection ${selection}, pinned routes: ${cfg.fallbackRoutes.length}`);
     }
   }
 
@@ -1196,52 +1205,68 @@ function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Move this agent onto another route, in the order the Host supports it: the
-   * Session controller's `selectForNextRequest` (session event + live selection
-   * + the host's own "model changed" notice), else appending the same
-   * `model/selection` event ourselves, else the plain `agent/request` override.
-   * In every case the next request is forced by our own waterfall listener,
-   * which sits in front of the host's model-selection one.
+   * Move this agent onto another route, in the order the Host supports it.
+   *
+   * DSH 0.2.1+ owns model selection through `agent.model.select(selection)`:
+   * a synchronous, durable `model/selection` append that the host reads at the
+   * START of the next step. It is the only supported way to switch now — the
+   * old `agent/request` rewrite throws on these hosts (see ensureRouteGuard),
+   * and the retry loop reuses a selection frozen at step preparation, so the
+   * switch takes effect on the next step/turn, not the current retry.
+   *
+   * Legacy hosts (pre-0.2.1) are kept working: the Session controller's
+   * `selectForNextRequest`, else appending `model/selection` ourselves, and in
+   * the last resort the `agent/request` waterfall override armed below.
    */
   function applyRouteSwitch(agent, st, from, to, why) {
     const selection = { provider: to.provider, model: to.model };
-    ensureRouteGuard(agent, st);
     let how;
     let hostOwned = false;
-    // 1. The Session controller's own entry point: session event + live
-    //    selection + the host's "[model changed: …]" notice.
+    // 1. Modern Host: agent.model.select() records a durable model/selection
+    //    event that the next step reads. The host also emits its own
+    //    "[model changed: …]" notice from that event.
     try {
+      if (agent?.model && typeof agent.model.select === "function") {
+        agent.model.select(selection);
+        how = "recorded via agent.model.select — the next step runs on " + routeKey(to);
+        hostOwned = true;
+      }
+    } catch (error) {
+      log.dbg(`agent.model.select rejected the switch: ${errorText(error)}`);
+    }
+    // 2. Legacy Host: the Session controller's own entry point: session event
+    //    + live selection + the host's "[model changed: …]" notice. Its
+    //    `selection.assembled` only refreshes at the next assemble (once per
+    //    step), so we deliberately leave hostOwned=false and arm the request
+    //    override below to force the new route inside this step's retry loop.
+    if (!how) try {
       const api = typeof ctx.get === "function" ? ctx.get("sessionController")?.agents : undefined;
       if (api && typeof api.selectForNextRequest === "function") {
         api.selectForNextRequest(agent, selection);
         how = `recorded as a model/selection switch — the session continues on ${routeKey(to)}`;
-        hostOwned = true;
       }
     } catch (error) {
       log.dbg(`session controller rejected the switch: ${errorText(error)}`);
     }
-    // 2. No controller (this Host does not expose one): the GUI reads the same
-    //    `model/selection` session event, so append it ourselves and let the
-    //    `agent/request` override below carry the live effect.
+    // 3. No controller (this Host does not expose one): append the same
+    //    `model/selection` event ourselves so the GUI reads the new route.
     if (!how && typeof agent?.session?.append === "function") {
       try {
         agent.session.append("model/selection", selection);
-        how = `recorded in the session log — the session continues on ${routeKey(to)}`;
+        how = `recorded in the session log — the next step runs on ${routeKey(to)}`;
       } catch (error) {
         log.dbg(`session log rejected the switch: ${errorText(error)}`);
       }
     }
-    // The Host accepted the switch (`selectForNextRequest`), but its assembled
-    // selection only refreshes at the next `system-prompt/assemble` — which runs
-    // once per step, NOT inside this step's retry loop (the loop only calls
-    // `refreshContext`, whose waterfall "does not rerun"). Dropping our override
-    // here would let the Host's request-time listener re-impose the STALE
-    // assembled route on every retry, burning the switch budget on the route we
-    // just left. So the override stays armed in both cases; it self-clears once
-    // the outgoing request actually carries `wanted` (the Host caught up), and
-    // yields to any route someone else picked (actual !== routeFrom).
-    st.routeOverride = selection;
-    st.routeFrom = routeKey(from);
+    // Only a Host that accepted NEITHER durable API needs the request-time
+    // override. On modern/controller hosts the selection is already recorded,
+    // so arming the override would (a) rewrite agent/request — now a hard
+    // error on 0.2.1+ — and (b) overrule a user who moves the route back.
+    if (!hostOwned) {
+      ensureRouteGuard(agent, st);
+      st.routeOverride = selection;
+      st.routeFrom = routeKey(from);
+    }
     // The new route has served nothing yet: an `assistant/message` delivered by
     // the route we just left is no proof about this one, and letting it stand
     // would let the incident-gap rule close the new route's incident early.

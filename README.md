@@ -285,6 +285,20 @@ node dev\smoke.mjs "<插件目录>\index.js"                  # 201 passed / 0 f
 
 ## 变更记录
 
+### 1.8.6 — 适配 DSH 0.3.0（选模型重试不再撞宿主新规则）
+
+- DSH 0.2.1+ 把 provider/model 在 step 准备时冻结：`agent/request` 监听器里改模型会被宿主
+  直接抛错（"use agent.model.select() before step preparation"）。原 1.8.5 的选模型重试
+  一旦启用，就会在切换后的下一次请求上撞这条规则、把回合打死。
+- 现在优先用 `agent.model.select(selection)` 记录换路线（宿主在下一步读取，持久化且带
+  "[model changed]" 提示），新版宿主下**不再改写 `agent/request`**，因此不会触发抛错。
+- 旧宿主（pre-0.2.1）仍走 Session controller 的 `selectForNextRequest` + 请求覆盖，行为不变；
+  两条路径按宿主能力自动选择，不依赖版本号猜测。
+- 核心的同模型重试（Layer A）与回合级续跑（Layer B）在 0.3.0 上验证无变化：
+  `agent/request-error` 事件与载荷里的 `agent` 都还在。
+- 测试：单测 7/7、冒烟 208/208（新增第 50 项锁定 0.3.0 路径：切换走 agent.model.select、
+  `agent/request` 保持透传不再改模型）。
+
 ### 1.8.5 — 发布到 npm，README 与徽章同步
 
 - 包已发布到 npm：`npm i dsh-auto-rerun` 或 `plugin_manager install_bundle "dsh-auto-rerun"`。

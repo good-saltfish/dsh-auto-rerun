@@ -1337,5 +1337,36 @@ console.log("== 49. a host-owned switch keeps its guard armed against the stale 
   ok(moved.provider === "third" && moved.model === "x", "a route moved by someone else is respected afterwards");
 }
 
+console.log("== 50. DSH 0.2.1+: the switch uses agent.model.select and never rewrites agent/request ==");
+{
+  // DSH 0.2.1+ freezes provider/model at step preparation: an agent/request
+  // listener that changes them makes the host throw. The plugin must record
+  // the switch through the agent's own model API and leave the request
+  // waterfall untouched, or a live fallback crashes the turn.
+  const cfg = {
+    ...FAST, retries: 1, busyRouteBudgetMs: 60000, jitterRatio: 0,
+    fallbackRoutes: ["backup/model-b"], fallbackAfterFailures: 1, fallbackMaxSwitches: 1, debug: true,
+  };
+  const selected = [];
+  // An agent exposing model.select() is the Host's signal that it owns the
+  // selection and forbids request-time rewrites.
+  const agent = { id: "a50", model: { select: (s) => selected.push(s) } };
+  const ctx = makeCtx(cfg, { agentsList: [agent] });
+  for (let i = 0; i < 2; i++) {
+    await ctx.fireRequestError(
+      { agent, provider: "alpha", model: "q", failure: { code: "RATE_LIMIT", status: 429, message: "tpm exhausted" } }, undefined);
+  }
+  ok(selected.length === 1 && selected[0].provider === "backup" && selected[0].model === "model-b",
+    `the switch is recorded via agent.model.select (${JSON.stringify(selected[0])})`);
+  ok(ctx._logs.join("\n").includes("agent.model.select"), "the log names the modern selection API");
+
+  // The decisive regression guard: no agent/request listener may rewrite the
+  // route now. Feeding the OLD route back must pass through unchanged — on a
+  // real 0.3.0 host, rewriting it would throw and kill the request.
+  const passthrough = await ctx.fireRequest({ agent }, { provider: "alpha", model: "q" });
+  ok(passthrough.provider === "alpha" && passthrough.model === "q",
+    `agent/request is left untouched — no host crash on 0.2.1+ (${passthrough.provider}/${passthrough.model})`);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
